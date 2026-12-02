@@ -407,6 +407,7 @@ fun UploadsScreen() {
     val done = queue.count { it.status == UploadItem.DONE || it.status == UploadItem.DUPLICATE }
     val failed = queue.count { it.status == UploadItem.ERROR }
     val pending = queue.count { it.status == UploadItem.QUEUED || it.status == UploadItem.RUNNING }
+    val retrying = queue.count { it.waitingRetry }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -441,7 +442,11 @@ fun UploadsScreen() {
                 )
             }
             Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (failed > 0) Button(onClick = { UploadQueue.retryFailed() }) { Text("Reintentar $failed") }
+                if (failed + retrying > 0) {
+                    Button(onClick = { UploadQueue.retryFailed() }) {
+                        Text(if (failed > 0) "Reintentar ${failed + retrying}" else "Reintentar ahora")
+                    }
+                }
                 if (done + failed > 0) OutlinedButton(onClick = { UploadQueue.clearFinished() }) { Text("Limpiar lista") }
             }
             LazyColumn(
@@ -486,10 +491,17 @@ private fun UploadRow(item: UploadItem) {
                     when (item.status) {
                         UploadItem.DONE -> "Respaldada · ${sizeText(item.size)}"
                         UploadItem.DUPLICATE -> "Ya estaba respaldada"
-                        else -> "En espera · ${sizeText(item.size)}"
+                        else -> when {
+                            item.waitingRetry -> "Se reintentará sola en ${retryText(item.retryAt)} · ${item.error}"
+                            item.error.isNotEmpty() -> item.error
+                            item.partRefs.isNotEmpty() -> "En espera · sigue donde quedó"
+                            else -> "En espera · ${sizeText(item.size)}"
+                        }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (item.waitingRetry) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -501,5 +513,14 @@ private fun UploadRow(item: UploadItem) {
             UploadItem.RUNNING -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
             else -> {}
         }
+    }
+}
+
+private fun retryText(at: Long): String {
+    val s = ((at - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+    return when {
+        s < 60 -> "unos segundos"
+        s < 3600 -> "${s / 60} min"
+        else -> "${s / 3600} h"
     }
 }

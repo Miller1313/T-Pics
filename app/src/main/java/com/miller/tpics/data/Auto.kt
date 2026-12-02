@@ -1,6 +1,9 @@
 package com.miller.tpics.data
 
 import android.content.Context
+import androidx.core.content.FileProvider
+import android.provider.Settings
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.location.Geocoder
 import android.media.ExifInterface
@@ -21,6 +24,8 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.miller.tpics.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.Request
 import org.json.JSONArray
@@ -30,10 +35,10 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** Carga la sesión y lo ya respaldado cuando Android despierta la app en segundo plano. */
-suspend fun ensureOpen(): Boolean {
+suspend fun ensureOpen(kick: Boolean = true): Boolean {
     val s = Auth.session.value ?: return false
     Store.open(s.uid)
-    UploadQueue.open(s.uid)
+    UploadQueue.open(s.uid, kick)
     AutoBackup.open(s.uid)
     Suggestions.open(s.uid)
     return true
@@ -331,29 +336,110 @@ object Labeler {
     }.getOrNull()
 }
 
-/* ─────────────────── Aviso de versión nueva ─────────────────── */
+/* ─────────────────── Actualizar la app desde GitHub ─────────────────── */
+
+data class Release(val number: Int, val name: String, val notes: String, val url: String, val size: Long)
 
 object Updater {
-    /** Número de la última versión publicada, y su enlace de descarga. */
+    /** Número de la última versión publicada (0 si aún no se revisó). */
     val latest = MutableStateFlow(0)
+    val release = MutableStateFlow<Release?>(null)
+    /** Progreso de la descarga: null = sin descargar, 0..1 = descargando. */
+    val progress = MutableStateFlow<Float?>(null)
+
     @Volatile var url: String = ""
         private set
 
     val available: Boolean get() = latest.value > BuildConfig.VERSION_CODE
 
-    suspend fun check() {
-        runCatching {
-            val text = Http.exec(
-                Request.Builder().url("https://api.github.com/repos/Miller1313/T-Pics/releases/latest")
-                    .header("Accept", "application/vnd.github+json").build()
-            )
-            val o = JSONObject(text)
-            val n = o.optString("tag_name").removePrefix("build-").toIntOrNull() ?: return
-            val assets = o.optJSONArray("assets")
-            if (assets != null && assets.length() > 0) {
-                url = assets.getJSONObject(0).optString("browser_download_url")
+    /** Consulta GitHub. @return la versión publicada, o null si no se pudo revisar. */
+    suspend fun check(): Release? = runCatching {
+        val text = Http.exec(
+            Request.Builder().url("https://api.github.com/repos/Miller1313/T-Pics/releases/latest")
+                .header("Accept", "application/vnd.github+json").build()
+        )
+        val o = JSONObject(text)
+        val n = o.optString("tag_name").removePrefix("build-").toIntOrNull() ?: return@runCatching null
+        val assets = o.optJSONArray("assets")
+        var apk = ""
+        var size = 0L
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                if (a.optString("name").endsWith(".apk")) {
+                    apk = a.optString("browser_download_url")
+                    size = a.optLong("size")
+                    break
+                }
             }
-            latest.value = n
         }
+        // Notas de la versión: el mensaje del cambio, sin las líneas técnicas del final.
+        val notes = o.optString("body").lines()
+            .filterNot { it.startsWith("Co-Authored-By") || it.startsWith("Claude-Session") }
+            .joinToString("\n").trim()
+        val r = Release(n, o.optString("name").ifEmpty { "Versión $n" }, notes, apk, size)
+        url = apk
+        latest.value = n
+        release.value = r
+        r
+    }.getOrNull()
+
+    private fun dir(ctx: Context) = File(ctx.cacheDir, "updates").apply { mkdirs() }
+
+    /** Descarga el APK nuevo dentro de la app, mostrando el avance. */
+    suspend fun download(ctx: Context, r: Release): File = withContext(Dispatchers.IO) {
+        val target = File(dir(ctx), "T-Pics-${r.number}.apk")
+        if (target.exists() && r.size > 0 && target.length() == r.size) return@withContext target
+        dir(ctx).listFiles()?.forEach { it.delete() }
+        val part = File(dir(ctx), "descarga.tmp")
+        progress.value = 0f
+        try {
+            Http.client.newCall(Request.Builder().url(r.url).build()).execute().use { resp ->
+                if (!resp.isSuccessful) throw HttpError(resp.code, "")
+                val body = resp.body ?: throw java.io.IOException("Descarga vacía")
+                val total = body.contentLength().takeIf { it > 0 } ?: r.size
+                body.byteStream().use { input ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            if (total > 0) progress.value = (done.toFloat() / total).coerceIn(0f, 1f)
+                        }
+                    }
+                }
+            }
+            if (!part.renameTo(target)) throw java.io.IOException("No se pudo guardar la descarga")
+            target
+        } finally {
+            progress.value = null
+        }
+    }
+
+    /** ¿Android ya permite que T-Pics instale actualizaciones? */
+    fun canInstall(ctx: Context): Boolean =
+        Build.VERSION.SDK_INT < 26 || ctx.packageManager.canRequestPackageInstalls()
+
+    /** Abre el permiso "Instalar apps desconocidas" para T-Pics (solo se pide una vez). */
+    fun askInstallPermission(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            ctx.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    /** Abre el instalador de Android con el APK descargado. Se instala encima, sin perder nada. */
+    fun install(ctx: Context, apk: File) {
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", apk)
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 }

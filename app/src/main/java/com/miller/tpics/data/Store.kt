@@ -519,10 +519,10 @@ object Api {
     }
 
     /** Sube un trozo (máx. 19 MB) y devuelve su referencia firmada. */
-    suspend fun upload(bytes: ByteArray, length: Int, name: String): String {
+    suspend fun upload(bytes: ByteArray, length: Int, name: String, freshToken: Boolean = false): String {
         val req = Request.Builder()
             .url("${base()}/upload?n=${enc(name)}")
-            .header("Authorization", "Bearer ${Auth.token()}")
+            .header("Authorization", "Bearer ${Auth.token(freshToken)}")
             .post(bytes.toRequestBody("application/octet-stream".toMediaType(), 0, length))
             .build()
         return JSONObject(Http.exec(req)).getString("ref")

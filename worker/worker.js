@@ -153,10 +153,19 @@ async function getAccess(user, env) {
 
   const base = env.FIREBASE_DB_URL.replace(/\/$/, '');
   const q = `?auth=${encodeURIComponent(user.token)}`;
-  const [a, c] = await Promise.all([
-    fetch(`${base}/v2/admins/${user.uid}.json${q}`),
-    fetch(`${base}/v2/users/${user.uid}/account.json${q}`),
-  ]);
+  let a, c;
+  try {
+    [a, c] = await Promise.all([
+      fetch(`${base}/v2/admins/${user.uid}.json${q}`),
+      fetch(`${base}/v2/users/${user.uid}/account.json${q}`),
+    ]);
+  } catch {
+    throw fail(503, 'No se pudo comprobar tu cuenta, intenta de nuevo');
+  }
+  // Un fallo pasajero de Firebase no debe confundirse con "cuenta inactiva".
+  if ((!a.ok && a.status !== 401) || (!c.ok && c.status !== 401)) {
+    throw fail(503, 'No se pudo comprobar tu cuenta, intenta de nuevo');
+  }
   const admin = a.ok ? (await a.json()) === true : false;
   const account = c.ok ? await c.json() : null;
   const paidUntil = (account && account.paidUntil) || 0;
@@ -210,37 +219,86 @@ async function upload(request, url, env, user) {
 
   const length = Number(request.headers.get('Content-Length') || 0);
   if (length > MAX_PART) throw fail(413, 'Trozo demasiado grande');
-
-  const data = await request.arrayBuffer();
-  if (data.byteLength === 0) throw fail(400, 'Archivo vacío');
-  if (data.byteLength > MAX_PART) throw fail(413, 'Trozo demasiado grande');
+  if (!request.body) throw fail(400, 'Archivo vacío');
 
   const name = (url.searchParams.get('n') || 'archivo').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
+  // En la cabecera del formulario el nombre va sin acentos ni símbolos raros; el original queda en el texto.
+  const safeName = name.normalize('NFD').replace(/[^\w.\- ]/g, '_') || 'archivo';
+  const caption = `${user.uid} · ${name}`.slice(0, 1000);
 
-  const form = new FormData();
-  form.append('chat_id', env.STORAGE_CHAT_ID);
-  form.append('disable_notification', 'true');
-  form.append('disable_content_type_detection', 'true');
-  form.append('caption', `${user.uid} · ${name}`.slice(0, 1000));
-  form.append('document', new Blob([data], { type: 'application/octet-stream' }), name);
+  const fields = [
+    ['chat_id', String(env.STORAGE_CHAT_ID)],
+    ['disable_notification', 'true'],
+    ['disable_content_type_detection', 'true'],
+    ['caption', caption],
+  ];
+  const boundary = '----tpics' + crypto.randomUUID().replace(/-/g, '');
+  let headText = '';
+  for (const [k, v] of fields) {
+    headText += `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+  }
+  headText += `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+    'Content-Type: application/octet-stream\r\n\r\n';
+  const head = new TextEncoder().encode(headText);
+  const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
 
-  const r = await fetch(`${TG}/bot${botToken(env, 'g')}/sendDocument`, { method: 'POST', body: form });
+  let body;
+  let size = length;
+  if (length > 0) {
+    // El archivo pasa directo a Telegram sin cargarse en memoria: evita los cortes por
+    // límite de memoria o de CPU del plan gratuito de Cloudflare.
+    const { readable, writable } = new FixedLengthStream(head.byteLength + length + tail.byteLength);
+    body = readable;
+    (async () => {
+      let w = writable.getWriter();
+      await w.write(head);
+      w.releaseLock();
+      await request.body.pipeTo(writable, { preventClose: true });
+      w = writable.getWriter();
+      await w.write(tail);
+      await w.close();
+    })().catch((e) => writable.abort(e).catch(() => {}));
+  } else {
+    // Sin tamaño declarado: se lee completo (caso raro).
+    const data = new Uint8Array(await request.arrayBuffer());
+    if (data.byteLength === 0) throw fail(400, 'Archivo vacío');
+    if (data.byteLength > MAX_PART) throw fail(413, 'Trozo demasiado grande');
+    size = data.byteLength;
+    const all = new Uint8Array(head.byteLength + data.byteLength + tail.byteLength);
+    all.set(head, 0);
+    all.set(data, head.byteLength);
+    all.set(tail, head.byteLength + data.byteLength);
+    body = all;
+  }
+
+  let r;
+  try {
+    r = await fetch(`${TG}/bot${botToken(env, 'g')}/sendDocument`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body,
+    });
+  } catch {
+    throw fail(503, 'No se pudo conectar con Telegram');
+  }
   const out = await r.json().catch(() => ({}));
   if (!out.ok) {
-    if (out.error_code === 429) {
+    if (out.error_code === 429 || r.status === 429) {
       const wait = (out.parameters && out.parameters.retry_after) || 5;
       throw fail(429, 'Telegram pide esperar', wait);
     }
-    throw fail(502, 'Telegram rechazó el archivo: ' + (out.description || r.status));
+    // Errores 4xx de Telegram no se arreglan reintentando; los demás sí.
+    const code = out.error_code >= 400 && out.error_code < 500 ? 400 : 503;
+    throw fail(code, 'Telegram rechazó el archivo: ' + (out.description || r.status));
   }
 
   const m = out.result;
   const file = m.document || m.video || m.animation || m.audio ||
     (m.photo && m.photo[m.photo.length - 1]);
-  if (!file) throw fail(502, 'Telegram no devolvió el archivo');
+  if (!file) throw fail(503, 'Telegram no devolvió el archivo');
 
   const ref = await makeRef(env, user.uid, 'g', m.message_id, file.file_id);
-  return json({ ref, size: data.byteLength });
+  return json({ ref, size });
 }
 
 /* ──────────────────────────── Descargar ──────────────────────────── */

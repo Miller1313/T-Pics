@@ -37,6 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import com.miller.tpics.data.Updater
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
@@ -169,6 +171,7 @@ fun SettingsScreen() {
                     }
                 }
             }
+            UpdateSection()
             Section("Subidas") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -203,6 +206,113 @@ fun SettingsScreen() {
             text = { Text("Tus fotos siguen guardadas en la nube. Las subidas pendientes se cancelan.") },
             confirmButton = { TextButton(onClick = { confirmOut = false; signOutEverywhere() }) { Text("Cerrar sesión") } },
             dismissButton = { TextButton(onClick = { confirmOut = false }) { Text("Cancelar") } },
+        )
+    }
+}
+
+/* ───────────────────────────── Actualizaciones ───────────────────────────── */
+
+@Composable
+private fun UpdateSection() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val release by Updater.release.collectAsState()
+    val progress by Updater.progress.collectAsState()
+    var checking by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    var askPermission by remember { mutableStateOf(false) }
+
+    fun check() {
+        checking = true
+        message = ""
+        scope.launch {
+            val r = Updater.check()
+            checking = false
+            message = when {
+                r == null -> "No se pudo revisar. Comprueba tu conexión."
+                r.number <= BuildConfig.VERSION_CODE -> "Tienes la última versión."
+                else -> ""
+            }
+        }
+    }
+
+    fun update(r: com.miller.tpics.data.Release) {
+        if (!Updater.canInstall(ctx)) { askPermission = true; return }
+        scope.launch {
+            try {
+                Updater.install(ctx, Updater.download(ctx, r))
+            } catch (e: Exception) {
+                message = "No se pudo descargar: ${e.friendly()}"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) { if (Updater.release.value == null) check() }
+
+    Section("Actualizaciones") {
+        Line("Versión instalada", BuildConfig.VERSION_NAME)
+        val r = release
+        if (r != null && r.number > BuildConfig.VERSION_CODE) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Nueva versión disponible: 2.0.${r.number}",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (r.notes.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    r.notes, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 8,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            val p = progress
+            if (p != null) {
+                androidx.compose.material3.LinearProgressIndicator(
+                    progress = { p },
+                    modifier = Modifier.fillMaxWidth().height(6.dp),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("Descargando… ${(p * 100).toInt()} %", style = MaterialTheme.typography.bodySmall)
+            } else {
+                Button(onClick = { update(r) }, enabled = r.url.isNotEmpty()) {
+                    Text(if (r.size > 0) "Descargar e instalar (${sizeText(r.size)})" else "Descargar e instalar")
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Se instala encima de la actual: no pierdes fotos, etiquetas ni ajustes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = { check() }, enabled = !checking) {
+                Text(if (checking) "Buscando…" else "Buscar actualizaciones")
+            }
+        }
+        if (message.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+
+    if (askPermission) {
+        AlertDialog(
+            onDismissRequest = { askPermission = false },
+            title = { Text("Permitir actualizaciones") },
+            text = {
+                Text(
+                    "Android pedirá que permitas a T-Pics instalar apps. Activa la opción, vuelve a la app " +
+                        "y toca otra vez “Descargar e instalar”. Solo se hace una vez."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { askPermission = false; Updater.askInstallPermission(ctx) }) { Text("Ir al permiso") }
+            },
+            dismissButton = { TextButton(onClick = { askPermission = false }) { Text("Cancelar") } },
         )
     }
 }

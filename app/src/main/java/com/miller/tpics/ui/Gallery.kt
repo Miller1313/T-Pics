@@ -436,12 +436,8 @@ fun GalleryScreen(
             if (syncing || busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
             if (home && updateTo > BuildConfig.VERSION_CODE && Updater.url.isNotEmpty()) {
-                Notice("Hay una versión nueva de T-Pics", "Trae mejoras y correcciones. Se instala encima de la actual.", "Descargar") {
-                    runCatching {
-                        ctx.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(Updater.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    }
+                Notice("Hay una versión nueva de T-Pics", "Trae mejoras y correcciones. Se instala encima de la actual, sin perder nada.", "Ver y actualizar") {
+                    shell.nav.go(Screen.Settings)
                 }
             }
             if (home && api.isEmpty()) {

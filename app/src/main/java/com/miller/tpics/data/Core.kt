@@ -26,7 +26,8 @@ class HttpError(val code: Int, val body: String) : Exception("HTTP $code")
 object Http {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .writeTimeout(300, TimeUnit.SECONDS)
         .build()
 
@@ -49,11 +50,14 @@ fun Throwable.friendly(): String = when (this) {
     is HttpError -> when (code) {
         401, 403 -> "No tienes permiso para esto"
         402 -> "Tu cuenta no está activa"
+        413 -> "El archivo es demasiado grande"
         429 -> "Telegram pide esperar un momento"
+        in 500..599 -> "El servidor no respondió bien ($code)"
         else -> "Error del servidor ($code)"
     }
     is java.net.UnknownHostException, is java.net.ConnectException,
-    is java.net.SocketTimeoutException -> "Sin conexión a internet"
+    is java.net.SocketTimeoutException -> "La conexión tardó demasiado"
+    is java.io.IOException -> "Se cortó la conexión"
     else -> message ?: "Algo salió mal"
 }
 
@@ -178,10 +182,10 @@ object Auth {
 
     fun signOut() = save(null)
 
-    /** Token vigente; se renueva solo cuando está por vencer. */
-    suspend fun token(): String = mutex.withLock {
+    /** Token vigente; se renueva cuando está por vencer, o a la fuerza si el servidor lo rechazó. */
+    suspend fun token(force: Boolean = false): String = mutex.withLock {
         val s = session.value ?: throw AuthError("Inicia sesión de nuevo")
-        if (s.expiresAt - System.currentTimeMillis() > 5 * 60_000) return@withLock s.idToken
+        if (!force && s.expiresAt - System.currentTimeMillis() > 5 * 60_000) return@withLock s.idToken
 
         val req = Request.Builder()
             .url("https://securetoken.googleapis.com/v1/token?key=${BuildConfig.FB_API_KEY}")
