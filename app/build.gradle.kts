@@ -16,6 +16,11 @@ android {
         versionCode = buildNumber
         versionName = "2.0.$buildNumber"
 
+        // Solo procesadores de teléfono: el APK pesa la mitad y las actualizaciones bajan más rápido.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+
         // Identificadores públicos del proyecto Firebase (no son secretos).
         buildConfigField("String", "FB_API_KEY", "\"AIzaSyCmAGIaguvPdIW1XHdK4dvyvcFG_cBW7Fk\"")
         buildConfigField("String", "DB_URL", "\"https://t-pics-clientes-default-rtdb.firebaseio.com\"")
