@@ -15,6 +15,7 @@
 
 const MAX_PART = 19 * 1024 * 1024; // Telegram solo deja descargar 20 MB por archivo
 const TG = 'https://api.telegram.org';
+const VERSION = 3; // súbelo cada vez que cambie este archivo: así se comprueba qué versión está publicada
 
 export default {
   async fetch(request, env, ctx) {
@@ -62,7 +63,7 @@ async function route(request, env, ctx) {
   if (path === '/' || path === '/health') {
     const ready = !!(env.BOT_TOKEN && env.STORAGE_CHAT_ID && env.SIGNING_SECRET &&
       env.FIREBASE_PROJECT_ID && env.FIREBASE_DB_URL);
-    return json({ ok: true, service: 't-pics', ready });
+    return json({ ok: true, service: 't-pics', version: VERSION, ready });
   }
 
   const user = await authenticate(request, url, env);
@@ -83,6 +84,7 @@ async function route(request, env, ctx) {
 /* ───────────────────────── Sesión (Firebase) ───────────────────────── */
 
 let jwksCache = null;
+const rsaKeys = new Map();
 let jwksAt = 0;
 
 function b64uToBytes(s) {
@@ -133,8 +135,13 @@ async function authenticate(request, url, env) {
   const jwk = jwksCache.find((k) => k.kid === head.kid);
   if (!jwk) { jwksCache = null; throw fail(401, 'Sesión no válida'); }
 
-  const key = await crypto.subtle.importKey(
-    'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  // Las llaves se preparan una sola vez por servidor: ahorra tiempo de CPU en cada pedido.
+  let key = rsaKeys.get(jwk.kid);
+  if (!key) {
+    key = await crypto.subtle.importKey(
+      'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    rsaKeys.set(jwk.kid, key);
+  }
   const ok = await crypto.subtle.verify(
     'RSASSA-PKCS1-v1_5', key, b64uToBytes(parts[2]),
     new TextEncoder().encode(parts[0] + '.' + parts[1]));
@@ -183,10 +190,14 @@ async function getAccess(user, env) {
  * aunque conozca el file_id.
  */
 
+let hmacKey = null;
 async function hmac(env, text) {
-  const key = await crypto.subtle.importKey(
-    'raw', new TextEncoder().encode(env.SIGNING_SECRET),
-    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  if (!hmacKey) {
+    hmacKey = await crypto.subtle.importKey(
+      'raw', new TextEncoder().encode(env.SIGNING_SECRET),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  }
+  const key = hmacKey;
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
   return bytesToB64u(new Uint8Array(sig).slice(0, 16));
 }

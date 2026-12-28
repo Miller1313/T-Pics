@@ -52,13 +52,24 @@ fun Throwable.friendly(): String = when (this) {
         402 -> "Tu cuenta no está activa"
         413 -> "El archivo es demasiado grande"
         429 -> "Telegram pide esperar un momento"
-        in 500..599 -> "El servidor no respondió bien ($code)"
+        in 500..599 -> serverReason(body)?.let { "$it ($code)" } ?: "El servidor no respondió bien ($code)"
         else -> "Error del servidor ($code)"
     }
     is java.net.UnknownHostException, is java.net.ConnectException,
     is java.net.SocketTimeoutException -> "La conexión tardó demasiado"
     is java.io.IOException -> "Se cortó la conexión"
     else -> message ?: "Algo salió mal"
+}
+
+/** Motivo concreto de un error del servidor, para saber qué falló sin adivinar. */
+private fun serverReason(body: String): String? {
+    if (body.contains("1102") || body.contains("exceeded resource", ignoreCase = true) ||
+        body.contains("exceeded cpu", ignoreCase = true)
+    ) return "El servidor llegó a su límite de Cloudflare"
+    if (body.contains("1027") || body.contains("rate limited", ignoreCase = true)) {
+        return "Se agotaron los pedidos diarios gratis de Cloudflare"
+    }
+    return runCatching { JSONObject(body).optString("error").takeIf { it.isNotBlank() }?.take(90) }.getOrNull()
 }
 
 /* ─────────────────────────── Preferencias ─────────────────────────── */
