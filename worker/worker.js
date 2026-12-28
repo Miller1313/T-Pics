@@ -15,7 +15,7 @@
 
 const MAX_PART = 19 * 1024 * 1024; // Telegram solo deja descargar 20 MB por archivo
 const TG = 'https://api.telegram.org';
-const VERSION = 3; // súbelo cada vez que cambie este archivo: así se comprueba qué versión está publicada
+const VERSION = 4; // súbelo cada vez que cambie este archivo: así se comprueba qué versión está publicada
 
 export default {
   async fetch(request, env, ctx) {
@@ -233,10 +233,56 @@ async function upload(request, url, env, user) {
   if (!request.body) throw fail(400, 'Archivo vacío');
 
   const name = (url.searchParams.get('n') || 'archivo').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
-  // En la cabecera del formulario el nombre va sin acentos ni símbolos raros; el original queda en el texto.
-  const safeName = name.normalize('NFD').replace(/[^\w.\- ]/g, '_') || 'archivo';
   const caption = `${user.uid} · ${name}`.slice(0, 1000);
+  const ctype = request.headers.get('Content-Type') || '';
 
+  let r;
+  if (ctype.startsWith('multipart/form-data')) {
+    // Modo rápido (app 2.0.7+ y web): el teléfono ya armó el envío con el archivo.
+    // El servidor solo lo pasa a Telegram sin leerlo, así casi no gasta CPU
+    // (el plan gratis de Cloudflare permite apenas 10 ms por pedido).
+    if (length > MAX_PART + 64 * 1024) throw fail(413, 'Trozo demasiado grande');
+    const q = new URLSearchParams({
+      chat_id: String(env.STORAGE_CHAT_ID),
+      caption,
+      disable_notification: 'true',
+      disable_content_type_detection: 'true',
+    });
+    try {
+      r = await fetch(`${TG}/bot${botToken(env, 'g')}/sendDocument?${q}`, {
+        method: 'POST',
+        headers: { 'Content-Type': ctype },
+        body: request.body,
+      });
+    } catch {
+      throw fail(503, 'No se pudo conectar con Telegram');
+    }
+  } else {
+    r = await sendRaw(request, env, name, caption, length);
+  }
+  const out = await r.json().catch(() => ({}));
+  if (!out.ok) {
+    if (out.error_code === 429 || r.status === 429) {
+      const wait = (out.parameters && out.parameters.retry_after) || 5;
+      throw fail(429, 'Telegram pide esperar', wait);
+    }
+    // Errores 4xx de Telegram no se arreglan reintentando; los demás sí.
+    const code = out.error_code >= 400 && out.error_code < 500 ? 400 : 503;
+    throw fail(code, 'Telegram rechazó el archivo: ' + (out.description || r.status));
+  }
+
+  const m = out.result;
+  const file = m.document || m.video || m.animation || m.audio ||
+    (m.photo && m.photo[m.photo.length - 1]);
+  if (!file) throw fail(503, 'Telegram no devolvió el archivo');
+
+  const ref = await makeRef(env, user.uid, 'g', m.message_id, file.file_id);
+  return json({ ref, size: length });
+}
+
+/** Modo anterior (versiones viejas de la app): el servidor arma el envío. Gasta más CPU. */
+async function sendRaw(request, env, name, caption, length) {
+  const safeName = name.normalize('NFD').replace(/[^\w.\- ]/g, '_') || 'archivo';
   const fields = [
     ['chat_id', String(env.STORAGE_CHAT_ID)],
     ['disable_notification', 'true'],
@@ -282,9 +328,8 @@ async function upload(request, url, env, user) {
     body = all;
   }
 
-  let r;
   try {
-    r = await fetch(`${TG}/bot${botToken(env, 'g')}/sendDocument`, {
+    return await fetch(`${TG}/bot${botToken(env, 'g')}/sendDocument`, {
       method: 'POST',
       headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
       body,
@@ -292,24 +337,6 @@ async function upload(request, url, env, user) {
   } catch {
     throw fail(503, 'No se pudo conectar con Telegram');
   }
-  const out = await r.json().catch(() => ({}));
-  if (!out.ok) {
-    if (out.error_code === 429 || r.status === 429) {
-      const wait = (out.parameters && out.parameters.retry_after) || 5;
-      throw fail(429, 'Telegram pide esperar', wait);
-    }
-    // Errores 4xx de Telegram no se arreglan reintentando; los demás sí.
-    const code = out.error_code >= 400 && out.error_code < 500 ? 400 : 503;
-    throw fail(code, 'Telegram rechazó el archivo: ' + (out.description || r.status));
-  }
-
-  const m = out.result;
-  const file = m.document || m.video || m.animation || m.audio ||
-    (m.photo && m.photo[m.photo.length - 1]);
-  if (!file) throw fail(503, 'Telegram no devolvió el archivo');
-
-  const ref = await makeRef(env, user.uid, 'g', m.message_id, file.file_id);
-  return json({ ref, size });
 }
 
 /* ──────────────────────────── Descargar ──────────────────────────── */

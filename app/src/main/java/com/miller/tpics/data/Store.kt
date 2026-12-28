@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -518,12 +519,34 @@ object Api {
         return b
     }
 
+    @Volatile private var serverVersion = -1
+
+    /** Versión del servidor publicado (se pregunta una vez). Desde la 4 acepta el envío ya armado. */
+    private suspend fun serverVersion(): Int {
+        if (serverVersion >= 0) return serverVersion
+        val v = runCatching {
+            JSONObject(Http.exec(Request.Builder().url("${base()}/health").build())).optInt("version", 0)
+        }.getOrDefault(-1)
+        if (v >= 0) serverVersion = v
+        return v.coerceAtLeast(0)
+    }
+
     /** Sube un trozo (máx. 19 MB) y devuelve su referencia firmada. */
     suspend fun upload(bytes: ByteArray, length: Int, name: String, freshToken: Boolean = false): String {
+        val file = bytes.toRequestBody("application/octet-stream".toMediaType(), 0, length)
+        val body = if (serverVersion() >= 4) {
+            // El teléfono arma el envío completo; el servidor solo lo reenvía a Telegram
+            // y así no supera el límite de CPU del plan gratis de Cloudflare.
+            val safe = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFD)
+                .replace(Regex("[^A-Za-z0-9._\\- ]"), "_").ifBlank { "archivo" }
+            MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart("document", safe, file).build()
+        } else {
+            file
+        }
         val req = Request.Builder()
             .url("${base()}/upload?n=${enc(name)}")
             .header("Authorization", "Bearer ${Auth.token(freshToken)}")
-            .post(bytes.toRequestBody("application/octet-stream".toMediaType(), 0, length))
+            .post(body)
             .build()
         return JSONObject(Http.exec(req)).getString("ref")
     }
